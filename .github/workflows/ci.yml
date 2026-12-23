@@ -1,0 +1,133 @@
+name: Rakazo Cloudron CI
+on: [push, pull_request]
+permissions:
+  contents: read
+
+jobs:
+  unit-and-metadata:
+    name: Typecheck, unit tests, and Cloudron manifest check
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+      - run: npm run cloudron:verify
+
+  container-smoke:
+    name: Build and smoke-test read-only Cloudron container + NOCREATEROLE Postgres + bridge
+    needs: unit-and-metadata
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Build Rakazo Cloudron image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          push: false
+          sbom: false
+          provenance: false
+          tags: rakazo-cloudron:ci
+          cache-from: type=gha,scope=rakazo-cloudron-v1
+          cache-to: type=gha,scope=rakazo-cloudron-v1,mode=max
+
+      - name: Smoke test read-only Cloudron container against NOCREATEROLE PostgreSQL 16 and mock KernDesk
+        shell: bash
+        run: |
+          set -euo pipefail
+          DATA_DIR=$(mktemp -d)
+          docker network create rakazo-ci-net
+
+          # Start PostgreSQL 16 and create an unprivileged NOCREATEROLE Cloudron-like DB owner
+          docker run -d \
+            --name rakazo-ci-pg \
+            --network rakazo-ci-net \
+            -e POSTGRES_PASSWORD=supersecret \
+            postgres:16-alpine
+
+          # Minimal mock KernDesk server on the bridge network to verify supervisor-bridge activation
+          docker run -d \
+            --name rakazo-ci-kerndesk \
+            --network rakazo-ci-net \
+            node:24-bookworm-slim \
+            node -e '
+              const http = require("http");
+              http.createServer((req, res) => {
+                res.writeHead(200, { "Content-Type": "application/json" });
+                res.end(JSON.stringify({ state: "running", ok: true }));
+              }).listen(3000, "0.0.0.0");
+            '
+
+          trap 'docker logs rakazo-ci-app || true; docker rm -f rakazo-ci-app rakazo-ci-kerndesk rakazo-ci-pg || true; docker network rm rakazo-ci-net || true; sudo rm -rf "${DATA_DIR}"' EXIT
+
+          for _ in $(seq 1 30); do
+            if docker exec rakazo-ci-pg pg_isready -U postgres >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+
+          docker exec rakazo-ci-pg psql -U postgres -v ON_ERROR_STOP=1 \
+            -c "CREATE ROLE cloudron_user WITH LOGIN PASSWORD 'cloudron_pw' NOCREATEROLE NOCREATEDB NOSUPERUSER;" \
+            -c "CREATE DATABASE cloudron_db OWNER cloudron_user;"
+
+          docker run -d \
+            --name rakazo-ci-app \
+            --network rakazo-ci-net \
+            --read-only \
+            --cap-drop=ALL \
+            --cap-add=SETUID \
+            --cap-add=SETGID \
+            --cap-add=CHOWN \
+            --cap-add=DAC_OVERRIDE \
+            --tmpfs /run:rw,exec,size=256m \
+            --tmpfs /tmp:rw,nosuid,size=512m \
+            -v "${DATA_DIR}:/app/data" \
+            -e CLOUDRON_APP_ORIGIN=https://rakazo.cloudron.example \
+            -e CLOUDRON_APP_DOMAIN=rakazo.cloudron.example \
+            -e CLOUDRON_OIDC_ISSUER=https://my.cloudron.example/openid \
+            -e CLOUDRON_OIDC_CLIENT_ID=rakazo-client \
+            -e CLOUDRON_OIDC_CLIENT_SECRET=rakazo-oidc-secret-value \
+            -e CLOUDRON_POSTGRESQL_URL=postgresql://cloudron_user:cloudron_pw@rakazo-ci-pg:5432/cloudron_db \
+            -e KERNDESK_URL=http://rakazo-ci-kerndesk:3000 \
+            -e KERNDESK_API_TOKEN=kdk_ci_smoke_token \
+            -p 127.0.0.1:4290:3000 \
+            rakazo-cloudron:ci
+
+          READY=0
+          for i in $(seq 1 150); do
+            if [[ "$(docker inspect -f '{{.State.Running}}' rakazo-ci-app 2>/dev/null || echo false)" != "true" ]]; then
+              echo "Container exited early at ${i}s!" >&2
+              exit 1
+            fi
+            if health=$(curl -fsS http://127.0.0.1:4290/health 2>/dev/null); then
+              echo "Web /health proxy response (${i}s): ${health}"
+              READY=1
+              break
+            fi
+            sleep 1
+          done
+          test "${READY}" -eq 1
+
+          CONTAINER_IP=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' rakazo-ci-app)
+          curl -fsS -H "Host: ${CONTAINER_IP}:3000" http://127.0.0.1:4290/health >/dev/null
+
+          index_html=$(curl -fsS -H "Host: rakazo.cloudron.example" http://127.0.0.1:4290/)
+          echo "${index_html}" | grep -qi '<!doctype html'
+
+          bridge_health=$(docker exec rakazo-ci-app curl -fsS http://127.0.0.1:7091/health)
+          echo "Bridge health: ${bridge_health}"
+          echo "${bridge_health}" | grep -q '"backend":"kerndesk"'

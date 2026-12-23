@@ -1,0 +1,9 @@
+.git
+.github
+node_modules
+test
+scripts
+*.md
+CloudronVersions.json
+logo.svg
+logo.png

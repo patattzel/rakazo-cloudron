@@ -1,0 +1,23 @@
+{
+  "name": "rakazo-cloudron",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Cloudron 10+ Community App package for Rakazo with built-in KernDesk & Kernbox computer bridge",
+  "type": "module",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "typecheck": "bash -n start.sh && node --check scripts/cloudron-versions.mjs && node --check scripts/generate-logo.mjs && node --check bridge/patch-image.mjs && node --check bridge/supervisor-bridge.mjs && node --check bridge/seed-integrations.mjs",
+    "test": "node --test test/*.test.mjs",
+    "build": "node scripts/generate-logo.mjs --check",
+    "logo:generate": "node scripts/generate-logo.mjs",
+    "cloudron:verify": "node scripts/cloudron-versions.mjs --verify",
+    "cloudron:versions": "node scripts/cloudron-versions.mjs",
+    "cloudron:changelog": "node scripts/cloudron-versions.mjs --changelog"
+  },
+  "dependencies": {
+    "pg": "^8.16.3",
+    "ws": "^8.18.3"
+  }
+}

@@ -1,0 +1,360 @@
+name: Release Cloudron Community App
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (X.Y.Z, defaults to CloudronManifest.json version)"
+        required: false
+        type: string
+      publish_state:
+        description: "Cloudron catalog publishState"
+        required: false
+        default: "published"
+        type: choice
+        options:
+          - published
+          - testing
+
+concurrency:
+  group: cloudron-release
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  validate:
+    name: Validate metadata and tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      sha: ${{ steps.meta.outputs.sha }}
+      short_sha: ${{ steps.meta.outputs.short_sha }}
+      publish_state: ${{ steps.meta.outputs.publish_state }}
+      image_repo: ${{ steps.meta.outputs.image_repo }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - run: npm run build
+      - name: Resolve and verify release metadata
+        id: meta
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_STATE: ${{ inputs.publish_state }}
+        run: |
+          set -euo pipefail
+          MANIFEST_VERSION=$(node -p 'JSON.parse(require("node:fs").readFileSync("CloudronManifest.json", "utf8")).version')
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            TARGET_TAG="${GITHUB_REF_NAME}"
+            TARGET_VERSION="${TARGET_TAG#v}"
+          else
+            TARGET_VERSION="${INPUT_VERSION:-$MANIFEST_VERSION}"
+            TARGET_TAG="v${TARGET_VERSION}"
+          fi
+
+          node scripts/cloudron-versions.mjs --verify --tag "${TARGET_TAG}"
+
+          PUBLISH_STATE="${INPUT_STATE:-published}"
+          IMAGE_REPO="ghcr.io/${GITHUB_REPOSITORY,,}"
+          SHORT_SHA="${GITHUB_SHA:0:7}"
+
+          {
+            echo "version=${TARGET_VERSION}"
+            echo "tag=${TARGET_TAG}"
+            echo "sha=${GITHUB_SHA}"
+            echo "short_sha=${SHORT_SHA}"
+            echo "publish_state=${PUBLISH_STATE}"
+            echo "image_repo=${IMAGE_REPO}"
+          } >> "${GITHUB_OUTPUT}"
+
+  build-and-push:
+    name: Build, smoke-test, and push Rakazo Cloudron image
+    needs: validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image_digest: ${{ steps.push.outputs.image_digest }}
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build Rakazo Cloudron image locally
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          push: false
+          sbom: false
+          provenance: false
+          tags: |
+            ${{ needs.validate.outputs.image_repo }}:${{ needs.validate.outputs.version }}
+            ${{ needs.validate.outputs.image_repo }}:latest
+            ${{ needs.validate.outputs.image_repo }}:sha-${{ needs.validate.outputs.short_sha }}
+          labels: |
+            org.opencontainers.image.title=Rakazo for Cloudron
+            org.opencontainers.image.description=Self-hosted AI agents, collaborative spaces, automations, and live KernDesk/Kernbox Linux computers on Cloudron
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.url=https://github.com/${{ github.repository }}
+            org.opencontainers.image.version=${{ needs.validate.outputs.version }}
+            org.opencontainers.image.revision=${{ needs.validate.outputs.sha }}
+            org.opencontainers.image.licenses=Apache-2.0
+          cache-from: type=gha,scope=rakazo-cloudron-v1
+          cache-to: type=gha,scope=rakazo-cloudron-v1,mode=max
+
+      - name: Smoke test read-only Cloudron container against NOCREATEROLE PostgreSQL 16 and mock KernDesk
+        shell: bash
+        env:
+          IMAGE_REF: ${{ needs.validate.outputs.image_repo }}:${{ needs.validate.outputs.version }}
+        run: |
+          set -euo pipefail
+          DATA_DIR=$(mktemp -d)
+          docker network create rakazo-rel-net
+
+          docker run -d \
+            --name rakazo-rel-pg \
+            --network rakazo-rel-net \
+            -e POSTGRES_PASSWORD=supersecret \
+            postgres:16-alpine
+
+          docker run -d \
+            --name rakazo-rel-kerndesk \
+            --network rakazo-rel-net \
+            node:24-bookworm-slim \
+            node -e '
+              const http = require("http");
+              http.createServer((req, res) => {
+                res.writeHead(200, { "Content-Type": "application/json" });
+                res.end(JSON.stringify({ state: "running", ok: true }));
+              }).listen(3000, "0.0.0.0");
+            '
+
+          trap 'docker logs rakazo-rel-app || true; docker rm -f rakazo-rel-app rakazo-rel-kerndesk rakazo-rel-pg || true; docker network rm rakazo-rel-net || true; sudo rm -rf "${DATA_DIR}"' EXIT
+
+          for _ in $(seq 1 30); do
+            if docker exec rakazo-rel-pg pg_isready -U postgres >/dev/null 2>&1; then
+              break
+            fi
+            sleep 1
+          done
+
+          docker exec rakazo-rel-pg psql -U postgres -v ON_ERROR_STOP=1 \
+            -c "CREATE ROLE cloudron_user WITH LOGIN PASSWORD 'cloudron_pw' NOCREATEROLE NOCREATEDB NOSUPERUSER;" \
+            -c "CREATE DATABASE cloudron_db OWNER cloudron_user;"
+
+          docker run -d \
+            --name rakazo-rel-app \
+            --network rakazo-rel-net \
+            --read-only \
+            --cap-drop=ALL \
+            --cap-add=SETUID \
+            --cap-add=SETGID \
+            --cap-add=CHOWN \
+            --cap-add=DAC_OVERRIDE \
+            --tmpfs /run:rw,exec,size=256m \
+            --tmpfs /tmp:rw,nosuid,size=512m \
+            -v "${DATA_DIR}:/app/data" \
+            -e CLOUDRON_APP_ORIGIN=https://rakazo.cloudron.example \
+            -e CLOUDRON_APP_DOMAIN=rakazo.cloudron.example \
+            -e CLOUDRON_OIDC_ISSUER=https://my.cloudron.example/openid \
+            -e CLOUDRON_OIDC_CLIENT_ID=rakazo-client \
+            -e CLOUDRON_OIDC_CLIENT_SECRET=rakazo-oidc-secret-value \
+            -e CLOUDRON_POSTGRESQL_URL=postgresql://cloudron_user:cloudron_pw@rakazo-rel-pg:5432/cloudron_db \
+            -e KERNDESK_URL=http://rakazo-rel-kerndesk:3000 \
+            -e KERNDESK_API_TOKEN=kdk_release_smoke_token \
+            -p 127.0.0.1:4291:3000 \
+            "${IMAGE_REF}"
+
+          READY=0
+          for i in $(seq 1 150); do
+            if [[ "$(docker inspect -f '{{.State.Running}}' rakazo-rel-app 2>/dev/null || echo false)" != "true" ]]; then
+              echo "Container exited early at ${i}s!" >&2
+              exit 1
+            fi
+            if health=$(curl -fsS http://127.0.0.1:4291/health 2>/dev/null); then
+              echo "Web /health proxy response (${i}s): ${health}"
+              READY=1
+              break
+            fi
+            sleep 1
+          done
+          test "${READY}" -eq 1
+
+          CONTAINER_IP=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' rakazo-rel-app)
+          curl -fsS -H "Host: ${CONTAINER_IP}:3000" http://127.0.0.1:4291/health >/dev/null
+
+          index_html=$(curl -fsS -H "Host: rakazo.cloudron.example" http://127.0.0.1:4291/)
+          echo "${index_html}" | grep -qi '<!doctype html'
+
+          bridge_health=$(docker exec rakazo-rel-app curl -fsS http://127.0.0.1:7091/health)
+          echo "Bridge health: ${bridge_health}"
+          echo "${bridge_health}" | grep -q '"backend":"kerndesk"'
+
+      - name: Push verified image tags to GHCR and resolve immutable digest
+        id: push
+        shell: bash
+        env:
+          IMAGE_REPO: ${{ needs.validate.outputs.image_repo }}
+          VERSION: ${{ needs.validate.outputs.version }}
+          SHORT_SHA: ${{ needs.validate.outputs.short_sha }}
+        run: |
+          set -euo pipefail
+          docker push "${IMAGE_REPO}:${VERSION}"
+          docker push "${IMAGE_REPO}:latest"
+          docker push "${IMAGE_REPO}:sha-${SHORT_SHA}"
+
+          IMAGE_DIGEST=$(docker inspect --format='{{range .RepoDigests}}{{println .}}{{end}}' "${IMAGE_REPO}:${VERSION}" | grep "^${IMAGE_REPO}@sha256:" | head -n 1 || true)
+          if [[ -z "${IMAGE_DIGEST}" ]]; then
+            RAW_DIGEST=$(docker buildx imagetools inspect --format '{{json .Manifest.Digest}}' "${IMAGE_REPO}:${VERSION}" | tr -d '"')
+            IMAGE_DIGEST="${IMAGE_REPO}@${RAW_DIGEST}"
+          fi
+
+          if [[ ! "${IMAGE_DIGEST}" =~ ^${IMAGE_REPO}@sha256:[a-f0-9]{64}$ ]]; then
+            echo "Failed to resolve immutable GHCR digest (got: ${IMAGE_DIGEST})" >&2
+            exit 1
+          fi
+
+          echo "Published immutable image: ${IMAGE_DIGEST}"
+          echo "image_digest=${IMAGE_DIGEST}" >> "${GITHUB_OUTPUT}"
+
+  publish:
+    name: Update CloudronVersions.json and publish GitHub Release
+    needs:
+      - validate
+      - build-and-push
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: main
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+
+      - name: Update and verify CloudronVersions.json on main
+        shell: bash
+        env:
+          IMAGE_DIGEST: ${{ needs.build-and-push.outputs.image_digest }}
+          SOURCE_SHA: ${{ needs.validate.outputs.sha }}
+          VERSION: ${{ needs.validate.outputs.version }}
+          TAG: ${{ needs.validate.outputs.tag }}
+          PUBLISH_STATE: ${{ needs.validate.outputs.publish_state }}
+        run: |
+          set -euo pipefail
+          git pull --ff-only origin main
+
+          node scripts/cloudron-versions.mjs \
+            "${IMAGE_DIGEST}" \
+            "${SOURCE_SHA}" \
+            --state "${PUBLISH_STATE}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --write CloudronVersions.json
+
+          node scripts/cloudron-versions.mjs --verify --catalog CloudronVersions.json
+
+          git add CloudronVersions.json
+          if ! git diff --cached --quiet -- CloudronVersions.json; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git commit -m "chore(release): publish Cloudron catalog for ${TAG} [skip ci]"
+            git push origin main
+          fi
+
+          if ! git rev-parse -q --verify "refs/tags/${TAG}" >/dev/null; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git tag -a "${TAG}" "${SOURCE_SHA}" -m "Rakazo Cloudron ${TAG}"
+            git push origin "refs/tags/${TAG}"
+          fi
+
+      - name: Create or update GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          IMAGE_REPO: ${{ needs.validate.outputs.image_repo }}
+          IMAGE_DIGEST: ${{ needs.build-and-push.outputs.image_digest }}
+          VERSION: ${{ needs.validate.outputs.version }}
+          TAG: ${{ needs.validate.outputs.tag }}
+          PUBLISH_STATE: ${{ needs.validate.outputs.publish_state }}
+        run: |
+          set -euo pipefail
+          CHANGELOG_BODY=$(node scripts/cloudron-versions.mjs --changelog "${VERSION}")
+          CATALOG_URL="https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/main/CloudronVersions.json"
+
+          cat > /tmp/release-notes.md <<EOF
+          ## What's Changed
+
+          ${CHANGELOG_BODY}
+
+          ---
+
+          ## Install as a Cloudron Community App (Cloudron 10+)
+
+          1. Open your Cloudron Dashboard → **App Store** → **Add custom app / Community app**.
+          2. Paste the version catalog URL:
+             \`\`\`text
+             ${CATALOG_URL}
+             \`\`\`
+
+          Or install via the Cloudron CLI:
+
+          \`\`\`sh
+          cloudron install --versions-url ${CATALOG_URL}
+          \`\`\`
+
+          ## Container Image
+
+          - **Tag:** \`${IMAGE_REPO}:${VERSION}\`
+          - **Immutable Digest:** \`${IMAGE_DIGEST}\`
+          EOF
+
+          PRERELEASE_FLAG=()
+          if [[ "${PUBLISH_STATE}" != "published" || "${VERSION}" == *-* ]]; then
+            PRERELEASE_FLAG=(--prerelease)
+          fi
+
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release edit "${TAG}" \
+              --title "Rakazo for Cloudron ${TAG}" \
+              --notes-file /tmp/release-notes.md \
+              "${PRERELEASE_FLAG[@]}"
+            gh release upload "${TAG}" CloudronVersions.json CloudronManifest.json --clobber
+          else
+            gh release create "${TAG}" \
+              CloudronVersions.json CloudronManifest.json \
+              --title "Rakazo for Cloudron ${TAG}" \
+              --notes-file /tmp/release-notes.md \
+              "${PRERELEASE_FLAG[@]}"
+          fi

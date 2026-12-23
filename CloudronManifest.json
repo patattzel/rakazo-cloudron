@@ -1,0 +1,48 @@
+{
+  "id": "com.rakazo.cloudronapp",
+  "title": "Rakazo",
+  "author": "Rakazo Contributors",
+  "tagline": "Self-hosted AI agents, collaborative spaces, automations, and live Linux computers on Cloudron",
+  "description": "file://DESCRIPTION.md",
+  "changelog": "file://CHANGELOG.md",
+  "version": "0.1.0",
+  "upstreamVersion": "0.41.0",
+  "healthCheckPath": "/health",
+  "httpPort": 3000,
+  "manifestVersion": 2,
+  "memoryLimit": 2147483648,
+  "minBoxVersion": "10.0.0",
+  "optionalSso": true,
+  "icon": "logo.png",
+  "iconUrl": "https://raw.githubusercontent.com/patattzel/rakazo-cloudron/main/logo.png",
+  "mediaLinks": [
+    "https://raw.githubusercontent.com/patattzel/rakazo-cloudron/main/logo.png"
+  ],
+  "addons": {
+    "localstorage": {},
+    "postgresql": {},
+    "sendmail": {
+      "optional": true
+    },
+    "oidc": {
+      "loginRedirectUri": "/api/auth/callback/oidc",
+      "logoutRedirectUri": "/"
+    }
+  },
+  "tags": [
+    "ai",
+    "agents",
+    "bots",
+    "automation",
+    "chat",
+    "desktop"
+  ],
+  "website": "https://github.com/patattzel/rakazo-cloudron",
+  "documentationUrl": "https://github.com/patattzel/rakazo-cloudron#readme",
+  "forumUrl": "https://github.com/patattzel/rakazo-cloudron/issues",
+  "packageUrl": "https://github.com/patattzel/rakazo-cloudron",
+  "packagerName": "patattzel",
+  "packagerUrl": "https://github.com/patattzel",
+  "contactEmail": "patattzel@users.noreply.github.com",
+  "postInstallMessage": "file://POSTINSTALL.md"
+}
