@@ -1,0 +1,58 @@
+{
+  "stable": true,
+  "versions": {
+    "0.1.0": {
+      "manifest": {
+        "id": "com.rakazo.cloudronapp",
+        "title": "Rakazo",
+        "author": "Rakazo Contributors",
+        "tagline": "Self-hosted AI agents, collaborative spaces, automations, and live Linux computers on Cloudron",
+        "description": "Rakazo is a self-hosted workspace for AI agents, collaborative team spaces, scheduled automations, MCP tools, and interactive Linux computers.\n\n### Cloudron Packaging Highlights\n\n- **Native Cloudron SSO (OIDC)**: Sign in seamlessly with your Cloudron account (or install without SSO and complete first-account password setup).\n- **Managed PostgreSQL & Mail**: Pre-wired to Cloudron's PostgreSQL 16 addon (compatible with unprivileged `NOCREATEROLE` app roles) and Cloudron's outbound SMTPS relay with automatic certificate verification.\n- **Hardened Read-Only Container**: Runs unprivileged (`node`) on a `--read-only` root filesystem with all persistent workspace state, encrypted secrets, and user configuration stored cleanly under `/app/data` for automatic Cloudron backups.\n- **Built-in KernDesk & Kernbox Computer Bridge**: Connect Rakazo agents directly to a Cloudron **KernDesk** desktop (`KERNDESK_URL` + `KERNDESK_API_TOKEN`) or a **Kernbox** VM host (`KERNBOX_URL` + `KERNBOX_API_TOKEN`) in `/app/data/config.env` for full GUI desktop automation, live screen takeover, interactive terminal access, and auto-registered organization-wide MCP tools—with zero privileged Docker-in-Docker inside Cloudron.",
+        "changelog": "- Initial Cloudron 10+ Community App release packaging upstream Rakazo `v0.41.0`.\n- Added zero-touch Cloudron OIDC SSO integration with graceful `optionalSso` first-account password fallback.\n- Added unprivileged `--read-only` root filesystem support and Cloudron PostgreSQL (`NOCREATEROLE`) migration compatibility.\n- Added automatic Cloudron `SMTPS` certificate & SAN discovery so outbound mail satisfies Rakazo's strict TLS verification without disabling certificate checks.\n- Added built-in `supervisor-bridge.mjs` (`127.0.0.1:7091`) and `seed-integrations.mjs` connecting Rakazo's `DockerSandboxProvider` and organization-wide MCP tools directly to **KernDesk** (Omarchy 4.6 Wayland desktops on Cloudron) and **Kernbox** (isolated QEMU/KVM Linux VMs).",
+        "version": "0.1.0",
+        "upstreamVersion": "0.41.0",
+        "healthCheckPath": "/health",
+        "httpPort": 3000,
+        "manifestVersion": 2,
+        "memoryLimit": 2147483648,
+        "minBoxVersion": "10.0.0",
+        "optionalSso": true,
+        "iconUrl": "https://raw.githubusercontent.com/patattzel/rakazo-cloudron/544ad608efae3d4ee670bf6af166dba2943f0213/logo.png",
+        "mediaLinks": [
+          "https://raw.githubusercontent.com/patattzel/rakazo-cloudron/544ad608efae3d4ee670bf6af166dba2943f0213/logo.png"
+        ],
+        "addons": {
+          "localstorage": {},
+          "postgresql": {},
+          "sendmail": {
+            "optional": true
+          },
+          "oidc": {
+            "loginRedirectUri": "/api/auth/callback/oidc",
+            "logoutRedirectUri": "/"
+          }
+        },
+        "tags": [
+          "ai",
+          "agents",
+          "bots",
+          "automation",
+          "chat",
+          "desktop"
+        ],
+        "website": "https://github.com/patattzel/rakazo-cloudron",
+        "documentationUrl": "https://github.com/patattzel/rakazo-cloudron#readme",
+        "forumUrl": "https://github.com/patattzel/rakazo-cloudron/issues",
+        "packageUrl": "https://github.com/patattzel/rakazo-cloudron/tree/544ad608efae3d4ee670bf6af166dba2943f0213",
+        "packagerName": "patattzel",
+        "packagerUrl": "https://github.com/patattzel",
+        "contactEmail": "patattzel@users.noreply.github.com",
+        "postInstallMessage": "Rakazo is ready!\n\n### Signing In\n\n- **With Cloudron SSO (default)**: Click **Continue with Cloudron** on the sign-in screen. To grant deployment-owner/admin privileges to specific users, add their email addresses to `RAKAZO_ADMIN_EMAILS` in `/app/data/config.env` using Cloudron's File Manager and restart the app.\n- **Without Cloudron SSO**: Open the app URL to complete first-account setup with your email and password.\n\n### Connecting AI Models & Linux Computers (`/app/data/config.env`)\n\nOpen the Cloudron **File Manager** and edit `/app/data/config.env`, then restart the app:\n\n1. **AI Providers**: Configure model API keys directly in Rakazo's web UI (**Settings → Models**) or set `OPENROUTER_API_KEY`, `OPENAI_API_KEY`, or `ANTHROPIC_API_KEY` in `/app/data/config.env`.\n2. **KernDesk Desktop Computers (Cloudron-to-Cloudron)**:\n   ```ini\n   KERNDESK_URL=https://desk.example.com\n   KERNDESK_API_TOKEN=kdk_your_personal_api_token\n   ```\n3. **Kernbox Isolated VM Computers (Proxmox / Linux KVM host)**:\n   ```ini\n   KERNBOX_URL=https://kernbox.example.com\n   KERNBOX_API_TOKEN=kbx_your_api_token\n   ```\n\nWhen `KERNDESK_URL` or `KERNBOX_URL` is configured, Rakazo automatically enables its built-in computer supervisor bridge (live screen viewer, GUI actions, shell & file tools, and interactive terminal takeover) and registers the corresponding MCP server across your organization.",
+        "dockerImage": "ghcr.io/patattzel/rakazo-cloudron@sha256:fb1df54b0b721918e4ad4d60e4ec71e3b92284dd9fcf06b64183f2852aa4c198"
+      },
+      "creationDate": "Wed, 23 Dec 2026 11:29:32 GMT",
+      "ts": "Wed, 23 Dec 2026 11:29:32 GMT",
+      "publishState": "published"
+    }
+  }
+}
