@@ -107,6 +107,60 @@
       "creationDate": "Thu, 31 Dec 2026 13:01:12 GMT",
       "ts": "Thu, 31 Dec 2026 13:01:12 GMT",
       "publishState": "published"
+    },
+    "0.3.0": {
+      "manifest": {
+        "id": "com.rakazo.cloudronapp",
+        "title": "Rakazo",
+        "author": "Rakazo Contributors",
+        "tagline": "Self-hosted AI agents, collaborative spaces, automations, and live Linux computers on Cloudron",
+        "description": "Rakazo is a self-hosted workspace for AI agents, collaborative team spaces, scheduled automations, MCP tools, and interactive Linux computers.\n\n### Cloudron Packaging Highlights\n\n- **Native Cloudron SSO (OIDC)**: Sign in seamlessly with your Cloudron account (or install without SSO and complete first-account password setup).\n- **Managed PostgreSQL & Native Bot Email**: Pre-wired to Cloudron's PostgreSQL 16 addon (compatible with unprivileged `NOCREATEROLE` app roles), outbound SMTPS with automatic certificate verification, and a built-in Cloudron IMAP/Catch-All bot email bridge (`recvmail` or dedicated Cloudron bot domain) so every bot can receive and send emails natively on Cloudron.\n- **Hardened Read-Only Container**: Runs unprivileged (`node`) on a `--read-only` root filesystem with all persistent workspace state, encrypted secrets, and user configuration stored cleanly under `/app/data` for automatic Cloudron backups.\n- **Built-in KernDesk & Kernbox Computer Bridge**: Connect Rakazo agents directly to a Cloudron **KernDesk** desktop (`KERNDESK_URL` + `KERNDESK_API_TOKEN`) or a **Kernbox** VM host (`KERNBOX_URL` + `KERNBOX_API_TOKEN`) in `/app/data/config.env` for full GUI desktop automation, live screen takeover, interactive terminal access, and auto-registered organization-wide MCP tools—with zero privileged Docker-in-Docker inside Cloudron.",
+        "changelog": "- Upgraded upstream Rakazo from `v0.41.0` to `v0.50.0` (9 upstream releases including bot email recipient approvals enabled by default, editable `To`/`Cc`/`Bcc` email approval cards, SMTP OAuth 2.0 support, full shell-parser approval hardening, MCP sign-in revocation, Space events, unified routine triggers, Claude Opus/Sonnet 5.6 & GPT-6.3 Astra model support, 250 MiB default upload limit, DB deadlock fixes, and faster startup/shutdown).\n- Ensured `/run/ingress` is initialized on Cloudron's tmpfs `/run` alongside `/run/rakazo`.",
+        "version": "0.3.0",
+        "upstreamVersion": "0.50.0",
+        "healthCheckPath": "/health",
+        "httpPort": 3000,
+        "manifestVersion": 2,
+        "memoryLimit": 2147483648,
+        "minBoxVersion": "10.0.0",
+        "optionalSso": true,
+        "iconUrl": "https://raw.githubusercontent.com/patattzel/rakazo-cloudron/d1e7b6dbda52019acfb0d5b69a7afd8e157a554a/logo.png",
+        "mediaLinks": [
+          "https://raw.githubusercontent.com/patattzel/rakazo-cloudron/d1e7b6dbda52019acfb0d5b69a7afd8e157a554a/logo.png"
+        ],
+        "addons": {
+          "localstorage": {},
+          "postgresql": {},
+          "sendmail": {
+            "optional": true
+          },
+          "recvmail": {},
+          "oidc": {
+            "loginRedirectUri": "/api/auth/callback/oidc",
+            "logoutRedirectUri": "/"
+          }
+        },
+        "tags": [
+          "ai",
+          "agents",
+          "bots",
+          "automation",
+          "chat",
+          "desktop"
+        ],
+        "website": "https://github.com/patattzel/rakazo-cloudron",
+        "documentationUrl": "https://github.com/patattzel/rakazo-cloudron#readme",
+        "forumUrl": "https://github.com/patattzel/rakazo-cloudron/issues",
+        "packageUrl": "https://github.com/patattzel/rakazo-cloudron/tree/d1e7b6dbda52019acfb0d5b69a7afd8e157a554a",
+        "packagerName": "patattzel",
+        "packagerUrl": "https://github.com/patattzel",
+        "contactEmail": "patattzel@users.noreply.github.com",
+        "postInstallMessage": "Rakazo is ready!\n\n### Signing In\n\n- **With Cloudron SSO (default)**: Click **Continue with Cloudron** on the sign-in screen. To grant deployment-owner/admin privileges to specific users, add their email addresses to `RAKAZO_ADMIN_EMAILS` in `/app/data/config.env` using Cloudron's File Manager and restart the app.\n- **Without Cloudron SSO**: Open the app URL to complete first-account setup with your email and password.\n\n### Connecting AI Models & Linux Computers (`/app/data/config.env`)\n\nOpen the Cloudron **File Manager** and edit `/app/data/config.env`, then restart the app:\n\n1. **AI Providers**: Configure model API keys directly in Rakazo's web UI (**Settings → Models**) or set `OPENROUTER_API_KEY`, `OPENAI_API_KEY`, or `ANTHROPIC_API_KEY` in `/app/data/config.env`.\n2. **KernDesk Desktop Computers (Cloudron-to-Cloudron)**:\n   ```ini\n   KERNDESK_URL=https://desk.example.com\n   KERNDESK_API_TOKEN=kdk_your_personal_api_token\n   ```\n3. **Kernbox Isolated VM Computers (Proxmox / Linux KVM host)**:\n   ```ini\n   KERNBOX_URL=https://kernbox.example.com\n   KERNBOX_API_TOKEN=kbx_your_api_token\n   ```\n4. **Native Cloudron Bot Email Addresses (Inbound & Outbound)**:\n   - Create a Catch-All mailbox on a dedicated Cloudron bot domain/subdomain (e.g. `bots.example.com`), then add:\n     ```ini\n     BOT_EMAIL_DOMAIN=bots.example.com\n     BOT_EMAIL_IMAP_USER=catchall@bots.example.com\n     BOT_EMAIL_IMAP_PASSWORD=your-mailbox-password\n     # Optional outbound sending (Cloudron Email -> bots.example.com -> SMTP Relay):\n     BOT_EMAIL_SMTP_RELAY_TOKEN=your_cloudron_relay_token\n     ```\n   - Or assign a Catch-All mailbox via **Cloudron App → Email → Incoming** (`recvmail`) and simply set `BOT_EMAIL_ENABLED=true`.\n\nWhen `KERNDESK_URL` or `KERNBOX_URL` is configured, Rakazo automatically enables its built-in computer supervisor bridge (live screen viewer, GUI actions, shell & file tools, and interactive terminal takeover) and registers the corresponding MCP server across your organization.",
+        "dockerImage": "ghcr.io/patattzel/rakazo-cloudron@sha256:88dbecce35456ac0df2c37db548c50eff966378a480e0db4cc9a24b0b9890f25"
+      },
+      "creationDate": "Thu, 31 Dec 2026 13:13:47 GMT",
+      "ts": "Thu, 31 Dec 2026 13:13:47 GMT",
+      "publishState": "published"
     }
   }
 }
