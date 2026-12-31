@@ -1,12 +1,19 @@
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
 import http from "node:http";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { WebSocket, WebSocketServer } from "ws";
 
+import {
+  createBotEmailBridge,
+  extractInboundRecipients,
+  processUnseenMessages,
+  resolveBotEmailConfig,
+} from "../bridge/bot-email-bridge.mjs";
 import { patchApiProxySource, patchMigrationSql } from "../bridge/patch-image.mjs";
 import {
   buildMcpCredentialPayload,
@@ -630,9 +637,333 @@ test("supervisor-bridge: end-to-end Kernbox VM provisioning, observe, and teardo
   }
 });
 
+test("bot-email-bridge: resolves Cloudron recvmail, dedicated Catch-All, external IMAP, webhook, and outbound SMTP configs", () => {
+  // Safe by default: does not auto-enable even if Cloudron recvmail env vars are injected
+  const defaultOff = resolveBotEmailConfig({
+    CLOUDRON_MAIL_IMAP_SERVER: "mail",
+    CLOUDRON_MAIL_IMAPS_PORT: "9993",
+    CLOUDRON_MAIL_IMAP_USERNAME: "rakazo.app@example.com",
+    CLOUDRON_MAIL_IMAP_PASSWORD: "pw",
+    CLOUDRON_MAIL_TO_DOMAIN: "example.com",
+    RAKAZO_DEFAULT_INBOUND_EMAIL_SECRET: "default_secret_123",
+  });
+  assert.equal(defaultOff.mode, "off");
+  assert.equal(defaultOff.imap, null);
+  assert.equal(defaultOff.smtp.mode, "off");
+
+  // Native Cloudron recvmail zero-config opt-in
+  const recvmailCfg = resolveBotEmailConfig({
+    BOT_EMAIL_ENABLED: "true",
+    CLOUDRON_MAIL_IMAP_SERVER: "mail",
+    CLOUDRON_MAIL_IMAPS_PORT: "9993",
+    CLOUDRON_MAIL_IMAP_USERNAME: "rakazo.app@bots.example.com",
+    CLOUDRON_MAIL_IMAP_PASSWORD: "recvmail_pw",
+    CLOUDRON_MAIL_TO_DOMAIN: "bots.example.com",
+    RAKAZO_DEFAULT_INBOUND_EMAIL_SECRET: "default_secret_123",
+  });
+  assert.equal(recvmailCfg.mode, "imap");
+  assert.equal(recvmailCfg.domain, "bots.example.com");
+  assert.equal(recvmailCfg.inboundSecret, "default_secret_123");
+  assert.equal(recvmailCfg.imap.host, "mail");
+  assert.equal(recvmailCfg.imap.port, 9993);
+  assert.equal(recvmailCfg.imap.secure, true);
+  assert.equal(recvmailCfg.imap.rejectUnauthorized, false);
+  assert.equal(recvmailCfg.imap.user, "rakazo.app@bots.example.com");
+
+  // Dedicated Cloudron Catch-All subdomain + Cloudron SMTP Relay Token
+  const catchAllCfg = resolveBotEmailConfig({
+    BOT_EMAIL_DOMAIN: "bots.example.com",
+    BOT_EMAIL_IMAP_USER: "catchall@bots.example.com",
+    BOT_EMAIL_IMAP_PASSWORD: "catchall_pw",
+    BOT_EMAIL_SMTP_RELAY_TOKEN: "relay_tok_xyz",
+    CLOUDRON_MAIL_SMTP_SERVER: "mail",
+    CLOUDRON_MAIL_SMTPS_PORT: "2465",
+    RAKAZO_DEFAULT_INBOUND_EMAIL_SECRET: "default_secret_456",
+  });
+  assert.equal(catchAllCfg.mode, "imap");
+  assert.equal(catchAllCfg.imap.host, "mail");
+  assert.equal(catchAllCfg.imap.port, 9993);
+  assert.equal(catchAllCfg.imap.rejectUnauthorized, false);
+  assert.equal(catchAllCfg.smtp.mode, "relay-token");
+  assert.equal(catchAllCfg.smtp.user, "relay@bots.example.com");
+  assert.equal(catchAllCfg.smtp.pass, "relay_tok_xyz");
+  assert.equal(catchAllCfg.smtp.host, "mail");
+  assert.equal(catchAllCfg.smtp.port, 2465);
+
+  // External IMAP host enforces strict TLS + reuses IMAP creds for SMTP when configured
+  const extCfg = resolveBotEmailConfig({
+    BOT_EMAIL_DOMAIN: "bots.external.test",
+    BOT_EMAIL_IMAP_HOST: "imap.external.test",
+    BOT_EMAIL_IMAP_USER: "catchall@bots.external.test",
+    BOT_EMAIL_IMAP_PASSWORD: "ext_pw",
+    BOT_EMAIL_IMAP_PROCESSED_ACTION: "archive",
+    BOT_EMAIL_IMAP_ARCHIVE_MAILBOX: "Handled",
+    BOT_EMAIL_SMTP_HOST: "smtp.external.test",
+    BOT_EMAIL_SMTP_USE_IMAP_CREDENTIALS: "true",
+    INBOUND_EMAIL_SECRET: "custom_secret",
+  });
+  assert.equal(extCfg.mode, "imap");
+  assert.equal(extCfg.imap.port, 993);
+  assert.equal(extCfg.imap.rejectUnauthorized, true);
+  assert.equal(extCfg.imap.processedAction, "archive");
+  assert.equal(extCfg.imap.archiveMailbox, "Handled");
+  assert.equal(extCfg.smtp.mode, "credentials");
+  assert.equal(extCfg.smtp.user, "catchall@bots.external.test");
+  assert.equal(extCfg.smtp.pass, "ext_pw");
+  assert.equal(extCfg.smtp.port, 465);
+
+  // Webhook-only mode (Cloudflare / Postfix) stays compatible
+  const webhookCfg = resolveBotEmailConfig({
+    INBOUND_EMAIL_DOMAIN: "bots.cloudflare.test",
+    INBOUND_EMAIL_SECRET: "cf_secret",
+    BOT_EMAIL_USE_CLOUDRON_SENDMAIL: "true",
+  });
+  assert.equal(webhookCfg.mode, "webhook");
+  assert.equal(webhookCfg.imap, null);
+  assert.equal(webhookCfg.smtp.mode, "cloudron-sendmail");
+});
+
+test("bot-email-bridge: extracts RFC 5322 catch-all, multi-bot To/Cc, BCC Received-for, and subaddress recipients", () => {
+  const multiBotRaw = Buffer.from(
+    [
+      "Delivered-To: catchall@bots.example.com",
+      'To: "Scout, Bot" <scout@bots.example.com>, human@external.org',
+      "Cc: researcher@bots.example.com, scout+alerts@bots.example.com",
+      "From: Alice <alice@example.org>",
+      "Subject: Team task",
+      "",
+      "Hello bots!",
+    ].join("\r\n"),
+    "utf8",
+  );
+  const recipients = extractInboundRecipients(multiBotRaw, {
+    domain: "bots.example.com",
+    mailboxAddress: "catchall@bots.example.com",
+  });
+  assert.deepEqual(recipients, ["scout@bots.example.com", "researcher@bots.example.com"]);
+
+  // BCC delivered via Catch-All where only Received: ... for <...> preserves the envelope recipient
+  const bccRaw = Buffer.from(
+    [
+      "Delivered-To: catchall@bots.example.com",
+      "Received: from mail.sender.org by my.example.com",
+      "  with ESMTPS id abc123 for <secret-bot@bots.example.com>; Thu, 31 Dec 2026 12:00:00 +0000",
+      "To: undisclosed-recipients:;",
+      "From: Sender <sender@sender.org>",
+      "Subject: BCC check",
+      "",
+      "Secret code: 123456",
+    ].join("\r\n"),
+    "utf8",
+  );
+  assert.deepEqual(
+    extractInboundRecipients(bccRaw, {
+      domain: "bots.example.com",
+      mailboxAddress: "catchall@bots.example.com",
+    }),
+    ["secret-bot@bots.example.com"],
+  );
+
+  // Single-domain Cloudron subaddressing (rakazo.app+scout@example.com -> scout@example.com)
+  const subaddrRaw = Buffer.from(
+    [
+      "Delivered-To: rakazo.app+scout@example.com",
+      "To: rakazo.app+scout@example.com",
+      "From: Alice <alice@example.org>",
+      "Subject: Subaddress test",
+      "",
+      "Hi!",
+    ].join("\r\n"),
+    "utf8",
+  );
+  assert.deepEqual(
+    extractInboundRecipients(subaddrRaw, {
+      domain: "example.com",
+      mailboxAddress: "rakazo.app@example.com",
+      subaddressPrefix: "rakazo.app",
+    }),
+    ["scout@example.com"],
+  );
+});
+
+test("bot-email-bridge: delivers raw RFC822 messages, preserves DKIM bytes, handles archive/delete, and defers on 503", async () => {
+  const secret = "inbound_test_secret_999";
+  const deliveries = [];
+  let failRecipient = null;
+  let return413For = null;
+
+  const mockRakazoApi = http.createServer(async (req, res) => {
+    const url = new URL(req.url, "http://127.0.0.1");
+    assert.equal(req.method, "POST");
+    assert.equal(url.pathname, "/api/v1/email/inbound");
+    assert.equal(req.headers.authorization, `Bearer ${secret}`);
+    assert.equal(req.headers["content-type"], "message/rfc822");
+
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const raw = Buffer.concat(chunks);
+    const to = url.searchParams.get("to");
+
+    if (to === failRecipient) {
+      res.writeHead(503, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "Try again later" }));
+      return;
+    }
+    if (to === return413For) {
+      res.writeHead(413, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "Payload too large" }));
+      return;
+    }
+
+    deliveries.push({ to, raw });
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ ok: true }));
+  });
+
+  await new Promise((r) => mockRakazoApi.listen(0, "127.0.0.1", r));
+  const apiBaseUrl = `http://127.0.0.1:${mockRakazoApi.address().port}`;
+
+  const rawMsg1 = Buffer.from(
+    [
+      "DKIM-Signature: v=1; a=rsa-sha256; d=sender.test; s=sel; b=abc==",
+      "Delivered-To: catchall@bots.example.com",
+      "To: scout@bots.example.com, writer@bots.example.com",
+      "From: Alice <alice@sender.test>",
+      "Subject: Dual bot test",
+      "",
+      "Exact body bytes\r\n",
+    ].join("\r\n"),
+    "utf8",
+  );
+  const rawMsg2 = Buffer.from(
+    [
+      "To: paused-bot@bots.example.com",
+      "From: Alice <alice@sender.test>",
+      "Subject: Paused space test",
+      "",
+      "Retry me later",
+    ].join("\r\n"),
+    "utf8",
+  );
+  const rawMsg3 = Buffer.from(
+    [
+      "To: huge-bot@bots.example.com",
+      "From: Alice <alice@sender.test>",
+      "Subject: Oversized",
+      "",
+      "413 test",
+    ].join("\r\n"),
+    "utf8",
+  );
+
+  function createFakeImapClient(initialMessages) {
+    const messages = new Map(initialMessages.map((m) => [m.uid, { ...m }]));
+    const createdMailboxes = new Set(["INBOX"]);
+    const moved = [];
+    const deleted = [];
+    const emitter = new EventEmitter();
+
+    return Object.assign(emitter, {
+      messages,
+      createdMailboxes,
+      moved,
+      deleted,
+      async connect() {},
+      async logout() {},
+      close() {},
+      async getMailboxLock() {
+        return { release() {} };
+      },
+      async search(query) {
+        assert.deepEqual(query, { seen: false });
+        return Array.from(messages.values())
+          .filter((m) => !m.seen)
+          .map((m) => m.uid);
+      },
+      async fetchOne(uid) {
+        const m = messages.get(uid);
+        return m ? { uid: m.uid, source: m.source } : null;
+      },
+      async messageFlagsAdd(uid, flags) {
+        const m = messages.get(uid);
+        if (m && flags.includes("\\Seen")) m.seen = true;
+      },
+      async mailboxCreate(name) {
+        createdMailboxes.add(name);
+      },
+      async messageMove(uid, dest) {
+        if (!createdMailboxes.has(dest)) throw new Error("TRYCREATE");
+        moved.push({ uid, dest });
+        messages.delete(uid);
+      },
+      async messageDelete(uid) {
+        deleted.push(uid);
+        messages.delete(uid);
+      },
+    });
+  }
+
+  try {
+    failRecipient = "paused-bot@bots.example.com";
+    return413For = "huge-bot@bots.example.com";
+
+    const fakeClient = createFakeImapClient([
+      { uid: 101, seen: false, source: rawMsg1 },
+      { uid: 102, seen: false, source: rawMsg2 },
+      { uid: 103, seen: false, source: rawMsg3 },
+    ]);
+
+    const config = resolveBotEmailConfig({
+      BOT_EMAIL_DOMAIN: "bots.example.com",
+      BOT_EMAIL_IMAP_HOST: "mail",
+      BOT_EMAIL_IMAP_USER: "catchall@bots.example.com",
+      BOT_EMAIL_IMAP_PASSWORD: "pw",
+      BOT_EMAIL_IMAP_PROCESSED_ACTION: "archive",
+      BOT_EMAIL_IMAP_ARCHIVE_MAILBOX: "Processed",
+      INBOUND_EMAIL_SECRET: secret,
+    });
+
+    const stats1 = await processUnseenMessages({
+      client: fakeClient,
+      config,
+      apiBaseUrl,
+      logger: { log() {}, warn() {} },
+    });
+    assert.deepEqual(stats1, { checked: 3, delivered: 1, skipped: 0, deferred: 1, tooLarge: 1 });
+    assert.equal(deliveries.length, 2);
+    assert.equal(deliveries[0].to, "scout@bots.example.com");
+    assert.equal(deliveries[1].to, "writer@bots.example.com");
+    assert.ok(deliveries[0].raw.equals(rawMsg1), "Raw RFC822 bytes must remain untouched for DKIM");
+    assert.ok(fakeClient.createdMailboxes.has("Processed"));
+    assert.deepEqual(fakeClient.moved, [
+      { uid: 101, dest: "Processed" },
+      { uid: 103, dest: "Processed" },
+    ]);
+    // UID 102 returned 503 so it must stay UNSEEN in INBOX for retry
+    assert.equal(fakeClient.messages.get(102)?.seen, false);
+
+    // Resume Space and trigger real-time delivery via createBotEmailBridge + exists event
+    failRecipient = null;
+    const bridge = createBotEmailBridge({
+      config: { ...config, imap: { ...config.imap, processedAction: "delete", pollIntervalMs: 60_000 } },
+      apiBaseUrl,
+      createImapClient: () => fakeClient,
+      logger: { log() {}, warn() {} },
+    });
+    await bridge.start();
+    assert.equal(deliveries.length, 3);
+    assert.equal(deliveries[2].to, "paused-bot@bots.example.com");
+    assert.deepEqual(fakeClient.deleted, [102]);
+    await bridge.stop();
+  } finally {
+    await new Promise((r) => mockRakazoApi.close(r));
+  }
+});
+
 test("cloudron-versions: verifies manifest and builds digest-pinned CloudronVersions.json entry", async () => {
-  const verified = await verifyProject({ rootDir: ROOT_DIR, tag: "v0.1.0" });
-  assert.equal(verified.version, "0.1.0");
+  const manifest = JSON.parse(await readFile(join(ROOT_DIR, "CloudronManifest.json"), "utf8"));
+  const verified = await verifyProject({ rootDir: ROOT_DIR, tag: `v${manifest.version}` });
+  assert.equal(verified.version, manifest.version);
 
   const digest = `ghcr.io/patattzel/rakazo-cloudron@sha256:${"e".repeat(64)}`;
   const sha = "a".repeat(40);
@@ -642,7 +973,7 @@ test("cloudron-versions: verifies manifest and builds digest-pinned CloudronVers
     revision: sha,
     repo: "patattzel/rakazo-cloudron",
   });
-  assert.equal(version, "0.1.0");
+  assert.equal(version, manifest.version);
   assert.equal(entry.manifest.dockerImage, digest);
   assert.equal(
     entry.manifest.iconUrl,

@@ -20,5 +20,15 @@ Open the Cloudron **File Manager** and edit `/app/data/config.env`, then restart
    KERNBOX_URL=https://kernbox.example.com
    KERNBOX_API_TOKEN=kbx_your_api_token
    ```
+4. **Native Cloudron Bot Email Addresses (Inbound & Outbound)**:
+   - Create a Catch-All mailbox on a dedicated Cloudron bot domain/subdomain (e.g. `bots.example.com`), then add:
+     ```ini
+     BOT_EMAIL_DOMAIN=bots.example.com
+     BOT_EMAIL_IMAP_USER=catchall@bots.example.com
+     BOT_EMAIL_IMAP_PASSWORD=your-mailbox-password
+     # Optional outbound sending (Cloudron Email -> bots.example.com -> SMTP Relay):
+     BOT_EMAIL_SMTP_RELAY_TOKEN=your_cloudron_relay_token
+     ```
+   - Or assign a Catch-All mailbox via **Cloudron App → Email → Incoming** (`recvmail`) and simply set `BOT_EMAIL_ENABLED=true`.
 
 When `KERNDESK_URL` or `KERNBOX_URL` is configured, Rakazo automatically enables its built-in computer supervisor bridge (live screen viewer, GUI actions, shell & file tools, and interactive terminal takeover) and registers the corresponding MCP server across your organization.

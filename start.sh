@@ -25,10 +25,11 @@ BETTER_AUTH_SECRET=$(openssl rand -hex 32)
 SCREEN_PROXY_SECRET=$(openssl rand -hex 32)
 SANDBOX_SUPERVISOR_TOKEN=$(openssl rand -hex 32)
 MEETING_SIGNING_KEY=$(openssl rand -hex 32)
+RAKAZO_DEFAULT_INBOUND_EMAIL_SECRET=$(openssl rand -hex 32)
 EOF
   else
     umask 077
-    for key in ENCRYPTION_KEY BETTER_AUTH_SECRET SCREEN_PROXY_SECRET SANDBOX_SUPERVISOR_TOKEN MEETING_SIGNING_KEY; do
+    for key in ENCRYPTION_KEY BETTER_AUTH_SECRET SCREEN_PROXY_SECRET SANDBOX_SUPERVISOR_TOKEN MEETING_SIGNING_KEY RAKAZO_DEFAULT_INBOUND_EMAIL_SECRET; do
       if ! grep -qE "^${key}=" "${SECRETS_FILE}"; then
         echo "${key}=$(openssl rand -hex 32)" >> "${SECRETS_FILE}"
       fi
@@ -51,6 +52,44 @@ EOF
 # OPENAI_API_KEY=
 # ANTHROPIC_API_KEY=
 
+# ---------------------------------------------------------------------------
+# Native Cloudron Bot Email Addresses (Inbound & Outbound)
+# ---------------------------------------------------------------------------
+# Option A (Dedicated Cloudron Bot Domain / Subdomain with Catch-All mailbox):
+#   Create a Catch-All mailbox on e.g. bots.example.com in Cloudron Dashboard -> Email,
+#   then configure these 3 lines (IMAP host/port auto-resolve to Cloudron Mail):
+# BOT_EMAIL_DOMAIN=bots.example.com
+# BOT_EMAIL_IMAP_USER=catchall@bots.example.com
+# BOT_EMAIL_IMAP_PASSWORD=your-mailbox-password
+#
+# Option B (Zero-config Cloudron recvmail addon):
+#   Bind a Catch-All mailbox to Rakazo under Cloudron App -> Email -> Incoming, then set:
+# BOT_EMAIL_ENABLED=true
+#
+# Optional IMAP tuning (all have safe Cloudron defaults):
+# BOT_EMAIL_MODE=auto                     # auto | imap | webhook | off
+# BOT_EMAIL_IMAP_HOST=                    # defaults to Cloudron internal mail server
+# BOT_EMAIL_IMAP_PORT=                    # defaults to Cloudron IMAPS (9993) or 993
+# BOT_EMAIL_IMAP_MAILBOX=INBOX
+# BOT_EMAIL_IMAP_PROCESSED_ACTION=seen    # seen | archive | delete
+# BOT_EMAIL_IMAP_ARCHIVE_MAILBOX=Processed
+# BOT_EMAIL_IMAP_POLL_INTERVAL_MS=15000   # real-time IDLE + fallback poll interval
+# BOT_EMAIL_IMAP_IGNORE_ADDRESSES=        # comma-separated addresses to skip
+# BOT_EMAIL_SUBADDRESS_PREFIX=            # optional: e.g. rakazo.app to route rakazo.app+<bot>@domain
+#
+# Optional Outbound Bot Mail (lets bots send/reply as <bot>@BOT_EMAIL_DOMAIN):
+#   Recommended: create a Cloudron SMTP Relay Token under Email -> <bot-domain> -> SMTP Relay:
+# BOT_EMAIL_SMTP_RELAY_TOKEN=
+#   Or reuse the Cloudron IMAP mailbox (enable "Skip FROM address validation" on that mailbox):
+# BOT_EMAIL_SMTP_USE_IMAP_CREDENTIALS=true
+#   Or reuse the Cloudron app sendmail mailbox (if on the bot domain with Skip FROM validation):
+# BOT_EMAIL_USE_CLOUDRON_SENDMAIL=true
+#   Or specify any external SMTPS URL directly:
+# BOT_EMAIL_SMTP_URL=smtps://user:pass@smtp.example.com:465
+
+# ---------------------------------------------------------------------------
+# Companion Linux Computers (KernDesk / Kernbox)
+# ---------------------------------------------------------------------------
 # Companion Cloudron KernDesk desktop integration (shared Omarchy 4.6 Wayland desktop
 # with per-bot ~/Workspaces/<bot-slug> isolation, live screen/terminal takeover, and MCP):
 # KERNDESK_URL=https://desk.example.com
@@ -181,45 +220,84 @@ elif [[ -z "${OIDC_ISSUER:-}" ]]; then
   fi
 fi
 
-# 4. Cloudron outbound SMTPS (port 2465) certificate & SAN pinning
-if [[ -z "${SMTP_URL:-}" && -n "${CLOUDRON_MAIL_SMTP_SERVER:-}" && -n "${CLOUDRON_MAIL_SMTPS_PORT:-}" ]]; then
-  SMTP_CERT_FILE="/run/rakazo/smtp-cert.pem"
+# 4. Cloudron outbound SMTPS certificate & SAN pinning (account mail + bot mail)
+SMTP_CA_BUNDLE="/run/rakazo/smtp-certs.pem"
+rm -f "${SMTP_CA_BUNDLE}"
+if [[ -n "${NODE_EXTRA_CA_CERTS:-}" && -f "${NODE_EXTRA_CA_CERTS}" ]]; then
+  cat "${NODE_EXTRA_CA_CERTS}" > "${SMTP_CA_BUNDLE}"
+fi
+
+build_pinned_smtps_url() {
+  local host="$1"
+  local port="$2"
+  local user="$3"
+  local pass="$4"
+  local probe_cert="/run/rakazo/smtp-probe.pem"
+
   if timeout 5 openssl s_client \
-    -connect "${CLOUDRON_MAIL_SMTP_SERVER}:${CLOUDRON_MAIL_SMTPS_PORT}" \
+    -connect "${host}:${port}" \
     -showcerts </dev/null 2>/dev/null \
-    | awk '/-----BEGIN CERTIFICATE-----/,/-----END CERTIFICATE-----/' > "${SMTP_CERT_FILE}" \
-    && [[ -s "${SMTP_CERT_FILE}" ]]; then
-    SMTP_URL="$(node -e '
-      const fs = require("node:fs");
-      const { X509Certificate } = require("node:crypto");
-      const pem = fs.readFileSync(process.argv[1], "utf8");
-      const firstCert = pem.match(/-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----/)?.[0];
-      let servername = "";
-      if (firstCert) {
-        const x509 = new X509Certificate(firstCert);
-        const san = x509.subjectAltName || "";
-        const dnsMatch = san.match(/DNS:([^,\s]+)/);
-        if (dnsMatch) {
-          servername = dnsMatch[1];
-        } else {
-          const cnMatch = (x509.subject || "").match(/CN=([^\n/]+)/);
-          if (cnMatch) servername = cnMatch[1].trim();
+    | awk '/-----BEGIN CERTIFICATE-----/,/-----END CERTIFICATE-----/' > "${probe_cert}" \
+    && [[ -s "${probe_cert}" ]]; then
+    cat "${probe_cert}" >> "${SMTP_CA_BUNDLE}"
+    SMTPS_HOST="${host}" SMTPS_PORT="${port}" SMTPS_USER="${user}" SMTPS_PASS="${pass}" \
+      node -e '
+        const fs = require("node:fs");
+        const { X509Certificate } = require("node:crypto");
+        const pem = fs.readFileSync(process.argv[1], "utf8");
+        const firstCert = pem.match(/-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----/)?.[0];
+        const host = process.env.SMTPS_HOST || "";
+        let servername = "";
+        if (firstCert) {
+          const x509 = new X509Certificate(firstCert);
+          const san = x509.subjectAltName || "";
+          const dnsNames = Array.from(san.matchAll(/DNS:([^,\s]+)/g), (m) => m[1]);
+          const hostMatches = dnsNames.some((pattern) => {
+            if (pattern.toLowerCase() === host.toLowerCase()) return true;
+            if (pattern.startsWith("*.")) {
+              const suffix = pattern.slice(1).toLowerCase();
+              const lowerHost = host.toLowerCase();
+              return lowerHost.endsWith(suffix) && !lowerHost.slice(0, -suffix.length).includes(".");
+            }
+            return false;
+          });
+          if (!hostMatches) {
+            if (dnsNames.length > 0) {
+              servername = dnsNames[0];
+            } else {
+              const cnMatch = (x509.subject || "").match(/CN=([^\n/]+)/);
+              if (cnMatch) servername = cnMatch[1].trim();
+            }
+          }
         }
-      }
-      if (servername.startsWith("*.")) {
-        servername = "mail." + servername.slice(2);
-      }
-      const u = new URL("smtps://localhost");
-      u.username = process.env.CLOUDRON_MAIL_SMTP_USERNAME || "";
-      u.password = process.env.CLOUDRON_MAIL_SMTP_PASSWORD || "";
-      u.hostname = process.env.CLOUDRON_MAIL_SMTP_SERVER;
-      u.port = process.env.CLOUDRON_MAIL_SMTPS_PORT;
-      if (servername) {
-        u.searchParams.set("tls.servername", servername);
-      }
-      process.stdout.write(u.toString());
-    ' "${SMTP_CERT_FILE}")"
-    export SMTP_URL
+        if (servername.startsWith("*.")) {
+          servername = "mail." + servername.slice(2);
+        }
+        const u = new URL("smtps://localhost");
+        u.username = process.env.SMTPS_USER || "";
+        u.password = process.env.SMTPS_PASS || "";
+        u.hostname = host;
+        u.port = process.env.SMTPS_PORT || "465";
+        if (servername) {
+          u.searchParams.set("tls.servername", servername);
+        }
+        process.stdout.write(u.toString());
+      ' "${probe_cert}"
+    rm -f "${probe_cert}"
+    return 0
+  fi
+  rm -f "${probe_cert}"
+  return 1
+}
+
+if [[ -z "${SMTP_URL:-}" && -n "${CLOUDRON_MAIL_SMTP_SERVER:-}" && -n "${CLOUDRON_MAIL_SMTPS_PORT:-}" ]]; then
+  if PINNED_SMTP_URL="$(build_pinned_smtps_url \
+    "${CLOUDRON_MAIL_SMTP_SERVER}" \
+    "${CLOUDRON_MAIL_SMTPS_PORT}" \
+    "${CLOUDRON_MAIL_SMTP_USERNAME:-}" \
+    "${CLOUDRON_MAIL_SMTP_PASSWORD:-}")"; then
+    export SMTP_URL="${PINNED_SMTP_URL}"
+    [[ -s "${SMTP_CA_BUNDLE}" ]] && export NODE_EXTRA_CA_CERTS="${SMTP_CA_BUNDLE}"
     export EMAIL_PROVIDER="${EMAIL_PROVIDER:-smtp}"
     if [[ -z "${EMAIL_FROM:-}" && -n "${CLOUDRON_MAIL_FROM:-}" ]]; then
       if [[ -n "${CLOUDRON_MAIL_FROM_DISPLAY_NAME:-}" ]]; then
@@ -228,15 +306,70 @@ if [[ -z "${SMTP_URL:-}" && -n "${CLOUDRON_MAIL_SMTP_SERVER:-}" && -n "${CLOUDRO
         export EMAIL_FROM="${CLOUDRON_MAIL_FROM}"
       fi
     fi
-    if [[ -n "${NODE_EXTRA_CA_CERTS:-}" ]]; then
-      cat "${NODE_EXTRA_CA_CERTS}" >> "${SMTP_CERT_FILE}" || true
-    fi
-    export NODE_EXTRA_CA_CERTS="${SMTP_CERT_FILE}"
     echo "[rakazo-cloudron] Configured outbound Cloudron SMTPS (${CLOUDRON_MAIL_SMTP_SERVER}:${CLOUDRON_MAIL_SMTPS_PORT})."
   else
     echo "[rakazo-cloudron] WARNING: Could not extract TLS certificate from ${CLOUDRON_MAIL_SMTP_SERVER}:${CLOUDRON_MAIL_SMTPS_PORT}; outbound email disabled." >&2
   fi
 fi
+
+# 4b. Native Cloudron Bot Email resolution (inbound IMAP/webhook + outbound bot SMTPS)
+BOT_EMAIL_RESOLVED_FILE="/run/rakazo/bot-email-resolved.json"
+(
+  umask 077
+  node --input-type=module -e '
+    import { writeFileSync } from "node:fs";
+    import { resolveBotEmailConfig } from "/app/cloudron/bridge/bot-email-bridge.mjs";
+    try {
+      const cfg = resolveBotEmailConfig(process.env);
+      writeFileSync(process.argv[1], JSON.stringify(cfg), { mode: 0o600 });
+    } catch (err) {
+      console.error("[rakazo-cloudron] ERROR:", err.message);
+      process.exit(1);
+    }
+  ' "${BOT_EMAIL_RESOLVED_FILE}"
+)
+
+read_bot_email_field() {
+  node -e '
+    const fs = require("node:fs");
+    const data = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+    let cur = data;
+    for (const part of process.argv[2].split(".")) {
+      cur = cur == null ? "" : cur[part];
+    }
+    process.stdout.write(cur == null ? "" : String(cur));
+  ' "${BOT_EMAIL_RESOLVED_FILE}" "$1"
+}
+
+BOT_EMAIL_RESOLVED_MODE="$(read_bot_email_field "mode")"
+if [[ "${BOT_EMAIL_RESOLVED_MODE}" == "imap" || "${BOT_EMAIL_RESOLVED_MODE}" == "webhook" ]]; then
+  export INBOUND_EMAIL_DOMAIN="$(read_bot_email_field "domain")"
+  export INBOUND_EMAIL_SECRET="$(read_bot_email_field "inboundSecret")"
+  echo "[rakazo-cloudron] Configured bot inbound email (mode=${BOT_EMAIL_RESOLVED_MODE}, domain=${INBOUND_EMAIL_DOMAIN})."
+fi
+
+BOT_SMTP_MODE="$(read_bot_email_field "smtp.mode")"
+if [[ "${BOT_SMTP_MODE}" == "cloudron-sendmail" ]]; then
+  if [[ -n "${SMTP_URL:-}" ]]; then
+    export BOT_EMAIL_SMTP_URL="${SMTP_URL}"
+    echo "[rakazo-cloudron] Configured bot outbound SMTPS using Cloudron sendmail addon."
+  else
+    echo "[rakazo-cloudron] WARNING: BOT_EMAIL_USE_CLOUDRON_SENDMAIL=true set, but Cloudron sendmail SMTP_URL is unavailable." >&2
+  fi
+elif [[ "${BOT_SMTP_MODE}" == "relay-token" || "${BOT_SMTP_MODE}" == "credentials" ]]; then
+  BOT_SMTP_HOST="$(read_bot_email_field "smtp.host")"
+  BOT_SMTP_PORT="$(read_bot_email_field "smtp.port")"
+  BOT_SMTP_USER="$(read_bot_email_field "smtp.user")"
+  BOT_SMTP_PASS="$(read_bot_email_field "smtp.pass")"
+  if PINNED_BOT_SMTP_URL="$(build_pinned_smtps_url "${BOT_SMTP_HOST}" "${BOT_SMTP_PORT}" "${BOT_SMTP_USER}" "${BOT_SMTP_PASS}")"; then
+    export BOT_EMAIL_SMTP_URL="${PINNED_BOT_SMTP_URL}"
+    [[ -s "${SMTP_CA_BUNDLE}" ]] && export NODE_EXTRA_CA_CERTS="${SMTP_CA_BUNDLE}"
+    echo "[rakazo-cloudron] Configured bot outbound SMTPS (mode=${BOT_SMTP_MODE}, host=${BOT_SMTP_HOST}:${BOT_SMTP_PORT})."
+  else
+    echo "[rakazo-cloudron] WARNING: Could not extract TLS certificate from ${BOT_SMTP_HOST}:${BOT_SMTP_PORT}; bot outbound email disabled." >&2
+  fi
+fi
+rm -f "${BOT_EMAIL_RESOLVED_FILE}"
 
 # 5. Companion KernDesk / Kernbox computer bridge & private MCP allowance
 HAS_COMPANION_INTEGRATION="false"
@@ -313,7 +446,7 @@ if [[ "${HAS_COMPANION_INTEGRATION}" == "true" ]]; then
   PIDS+=("${SEED_PID}")
 fi
 
-# 8. Start Rakazo API and background Worker (scrubbing companion tokens that only bridge/seeder need)
+# 8. Start Rakazo API and background Worker (scrubbing companion/IMAP tokens that only bridges need)
 echo "[rakazo-cloudron] Starting @rakazo/api on 127.0.0.1:${API_PORT}..."
 (
   cd /app/apps/api
@@ -323,6 +456,11 @@ echo "[rakazo-cloudron] Starting @rakazo/api on 127.0.0.1:${API_PORT}..."
     -u CLOUDRON_POSTGRESQL_PASSWORD \
     -u CLOUDRON_OIDC_CLIENT_SECRET \
     -u CLOUDRON_MAIL_SMTP_PASSWORD \
+    -u CLOUDRON_MAIL_IMAP_PASSWORD \
+    -u BOT_EMAIL_IMAP_PASSWORD \
+    -u BOT_EMAIL_SMTP_PASSWORD \
+    -u BOT_EMAIL_SMTP_RELAY_TOKEN \
+    -u RAKAZO_DEFAULT_INBOUND_EMAIL_SECRET \
     node --enable-source-maps dist/index.js
 ) &
 API_PID=$!
@@ -337,12 +475,18 @@ echo "[rakazo-cloudron] Starting @rakazo/worker..."
     -u CLOUDRON_POSTGRESQL_PASSWORD \
     -u CLOUDRON_OIDC_CLIENT_SECRET \
     -u CLOUDRON_MAIL_SMTP_PASSWORD \
+    -u CLOUDRON_MAIL_IMAP_PASSWORD \
+    -u BOT_EMAIL_IMAP_PASSWORD \
+    -u BOT_EMAIL_SMTP_PASSWORD \
+    -u BOT_EMAIL_SMTP_RELAY_TOKEN \
+    -u INBOUND_EMAIL_SECRET \
+    -u RAKAZO_DEFAULT_INBOUND_EMAIL_SECRET \
     node --enable-source-maps --max-semi-space-size=64 dist/index.js
 ) &
 WORKER_PID=$!
 PIDS+=("${WORKER_PID}")
 
-# Wait for @rakazo/api /health before exposing web listener on :3000
+# Wait for @rakazo/api /health before starting inbound mail bridge and web listener on :3000
 API_READY=0
 for _ in $(seq 1 60); do
   if ! kill -0 "${API_PID}" 2>/dev/null; then
@@ -361,6 +505,39 @@ if [[ "${API_READY}" -ne 1 ]]; then
   exit 1
 fi
 
+# 8b. Start native Cloudron IMAP -> Rakazo bot email bridge when IMAP mode is active
+if [[ "${BOT_EMAIL_RESOLVED_MODE}" == "imap" ]]; then
+  echo "[rakazo-cloudron] Starting native Cloudron bot email IMAP bridge for domain=${INBOUND_EMAIL_DOMAIN}..."
+  (
+    exec env \
+      -u DATABASE_URL \
+      -u REALTIME_DATABASE_URL \
+      -u ENCRYPTION_KEY \
+      -u ENCRYPTION_MASTER_KEYS \
+      -u BETTER_AUTH_SECRET \
+      -u SCREEN_PROXY_SECRET \
+      -u SANDBOX_SUPERVISOR_TOKEN \
+      -u MEETING_SIGNING_KEY \
+      -u OIDC_CLIENT_SECRET \
+      -u SMTP_URL \
+      -u BOT_EMAIL_SMTP_URL \
+      -u BOT_EMAIL_SMTP_PASSWORD \
+      -u BOT_EMAIL_SMTP_RELAY_TOKEN \
+      -u KERNDESK_API_TOKEN \
+      -u KERNBOX_API_TOKEN \
+      -u OPENROUTER_API_KEY \
+      -u OPENAI_API_KEY \
+      -u ANTHROPIC_API_KEY \
+      -u CLOUDRON_POSTGRESQL_URL \
+      -u CLOUDRON_POSTGRESQL_PASSWORD \
+      -u CLOUDRON_OIDC_CLIENT_SECRET \
+      -u CLOUDRON_MAIL_SMTP_PASSWORD \
+      node /app/cloudron/bridge/bot-email-bridge.mjs
+  ) &
+  EMAIL_BRIDGE_PID=$!
+  PIDS+=("${EMAIL_BRIDGE_PID}")
+fi
+
 # 9. Start @rakazo/web preview server on 0.0.0.0:3000 with sensitive secrets scrubbed
 echo "[rakazo-cloudron] Starting @rakazo/web on 0.0.0.0:${WEB_PORT}..."
 (
@@ -376,6 +553,11 @@ echo "[rakazo-cloudron] Starting @rakazo/web on 0.0.0.0:${WEB_PORT}..."
     -u OIDC_CLIENT_SECRET \
     -u SMTP_URL \
     -u BOT_EMAIL_SMTP_URL \
+    -u BOT_EMAIL_SMTP_PASSWORD \
+    -u BOT_EMAIL_SMTP_RELAY_TOKEN \
+    -u BOT_EMAIL_IMAP_PASSWORD \
+    -u INBOUND_EMAIL_SECRET \
+    -u RAKAZO_DEFAULT_INBOUND_EMAIL_SECRET \
     -u KERNDESK_API_TOKEN \
     -u KERNBOX_API_TOKEN \
     -u OPENROUTER_API_KEY \
@@ -385,6 +567,7 @@ echo "[rakazo-cloudron] Starting @rakazo/web on 0.0.0.0:${WEB_PORT}..."
     -u CLOUDRON_POSTGRESQL_PASSWORD \
     -u CLOUDRON_OIDC_CLIENT_SECRET \
     -u CLOUDRON_MAIL_SMTP_PASSWORD \
+    -u CLOUDRON_MAIL_IMAP_PASSWORD \
     RAYON_NUM_THREADS=4 \
     ./node_modules/.bin/vite preview --host 0.0.0.0 --port "${WEB_PORT}"
 ) &

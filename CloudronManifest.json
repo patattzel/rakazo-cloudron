@@ -5,7 +5,7 @@
   "tagline": "Self-hosted AI agents, collaborative spaces, automations, and live Linux computers on Cloudron",
   "description": "file://DESCRIPTION.md",
   "changelog": "file://CHANGELOG.md",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "upstreamVersion": "0.41.0",
   "healthCheckPath": "/health",
   "httpPort": 3000,
@@ -24,6 +24,7 @@
     "sendmail": {
       "optional": true
     },
+    "recvmail": {},
     "oidc": {
       "loginRedirectUri": "/api/auth/callback/oidc",
       "logoutRedirectUri": "/"
