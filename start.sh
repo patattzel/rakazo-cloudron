@@ -10,6 +10,7 @@ if [[ "${1:-}" != "--unprivileged" && "$(id -u)" -eq 0 ]]; then
     /app/data/homes \
     /app/data/asset-archive \
     /app/data/email-copy \
+    /run/ingress \
     /run/rakazo/vite-temp \
     /tmp/rakazo-home \
     /tmp/rakazo-cache
@@ -108,7 +109,7 @@ EOF
     chmod 0600 "${CONFIG_FILE}"
   fi
 
-  chown -R node:node /app/data /run/rakazo /tmp/rakazo-home /tmp/rakazo-cache
+  chown -R node:node /app/data /run/ingress /run/rakazo /tmp/rakazo-home /tmp/rakazo-cache
   exec gosu node:node "$0" --unprivileged "$@"
 fi
 
@@ -124,6 +125,7 @@ mkdir -p \
   /app/data/homes \
   /app/data/asset-archive \
   /app/data/email-copy \
+  /run/ingress \
   /run/rakazo/vite-temp \
   /tmp/rakazo-home \
   /tmp/rakazo-cache

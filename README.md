@@ -1,6 +1,6 @@
 # Rakazo for Cloudron
 
-Cloudron 10+ Community App package for [Rakazo](https://github.com/elie222/rakazo) (`v0.41.0`), pre-wired for Cloudron OIDC SSO, PostgreSQL 16, outbound SMTPS mail, `--read-only` unprivileged execution, and a built-in **KernDesk / Kernbox** Linux computer & MCP bridge.
+Cloudron 10+ Community App package for [Rakazo](https://github.com/elie222/rakazo) (`v0.50.0`), pre-wired for Cloudron OIDC SSO, PostgreSQL 16, outbound SMTPS mail, native Cloudron bot email addresses, `--read-only` unprivileged execution, and a built-in **KernDesk / Kernbox** Linux computer & MCP bridge.
 
 ## Install on Cloudron 10+
 
