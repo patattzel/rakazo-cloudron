@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1.7
-FROM ghcr.io/elie222/rakazo/app:v0.41.0@sha256:719dab260f2daedb7b13a84ba0129549f9bf4dbd7ad633f97d119fe02a2d2de2
+FROM ghcr.io/elie222/rakazo/app:v0.50.0@sha256:297a5f6671e714a4a34f7248134a46329b9fda88e8468c07490306b5de4a5a4e
 
 USER root
 

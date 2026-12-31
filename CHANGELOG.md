@@ -1,5 +1,9 @@
 # Changelog
 
+## [0.3.0] - 2026-12-31
+- Upgraded upstream Rakazo from `v0.41.0` to `v0.50.0` (9 upstream releases including bot email recipient approvals enabled by default, editable `To`/`Cc`/`Bcc` email approval cards, SMTP OAuth 2.0 support, full shell-parser approval hardening, MCP sign-in revocation, Space events, unified routine triggers, Claude Opus/Sonnet 5.6 & GPT-6.3 Astra model support, 250 MiB default upload limit, DB deadlock fixes, and faster startup/shutdown).
+- Ensured `/run/ingress` is initialized on Cloudron's tmpfs `/run` alongside `/run/rakazo`.
+
 ## [0.2.0] - 2026-12-31
 - Added native Cloudron bot email support via built-in `bridge/bot-email-bridge.mjs` (IMAP `IDLE` + fallback polling) and Cloudron `recvmail` addon integration in `CloudronManifest.json`.
 - Supports both zero-config Cloudron `recvmail` (`BOT_EMAIL_ENABLED=true`) and dedicated Cloudron Catch-All bot domains/subdomains (`BOT_EMAIL_DOMAIN`, `BOT_EMAIL_IMAP_USER`, `BOT_EMAIL_IMAP_PASSWORD`) with automatic internal Cloudron IMAP (`mail:9993`) discovery, raw RFC 5322 DKIM preservation, multi-bot `To`/`Cc`/BCC/`Received-for` extraction, optional subaddress routing, and configurable processed actions (`seen`, `archive`, `delete`).
